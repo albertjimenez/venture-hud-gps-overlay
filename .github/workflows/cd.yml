@@ -22,12 +22,21 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
   release-binaries:
@@ -64,6 +73,7 @@ jobs:
             archive: targz
             exe: ""
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -71,6 +81,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # Each matrix entry gets its own cache entry so targets never share
+      # (and invalidate) each other's build artifacts.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Install cross toolchain (Linux)
         if: matrix.apt_pkgs != ''
         run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt_pkgs }}
@@ -99,20 +114,28 @@ jobs:
           STAGE=dist/dashcam-hud-rs
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/dashcam-hud-rs${{ matrix.exe }}" "$STAGE/"
-          cp config.json README.md "$STAGE/"
+          cp README.md "$STAGE/"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             (cd dist && zip -r "../dashcam-hud-rs-${{ matrix.target }}.zip" dashcam-hud-rs)
           else
             tar -czf "dashcam-hud-rs-${{ matrix.target }}.tar.gz" -C dist dashcam-hud-rs
           fi
+      - name: Checksums
+        shell: bash
+        run: |
+          shasum -a 256 dashcam-hud-rs-${{ matrix.target }}.* > "SHA256SUMS-${{ matrix.target }}.txt"
+          cat "SHA256SUMS-${{ matrix.target }}.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: dashcam-hud-rs-${{ matrix.target }}
-          path: dashcam-hud-rs-${{ matrix.target }}.*
+          path: |
+            dashcam-hud-rs-${{ matrix.target }}.*
+            SHA256SUMS-${{ matrix.target }}.txt
 
   publish-release:
     needs: release-binaries
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -124,5 +147,5 @@ jobs:
           files: |
             dashcam-hud-rs-*.tar.gz
             dashcam-hud-rs-*.zip
+            SHA256SUMS-*.txt
           generate_release_notes: true
-
