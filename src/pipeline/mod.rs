@@ -1,2 +1,2 @@
-pub(crate) mod pipeline;
-pub use pipeline::{OutputMode, RenderConfig, render};
+pub(crate) mod engine;
+pub use engine::{OutputMode, RenderConfig, probe_video, render};

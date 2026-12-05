@@ -18,8 +18,6 @@ I have used Claude Code to come up with most of the heavy logic but leveraged so
 ## Current Limitations
 
 - **Venture Dashcams only** – The telemetry extractor and HUD logic are tuned for the telemetry layout embedded in Venture dashcam footage.
-- **30 fps, 4K (3840×2160) only** – At the moment the renderer is hard‑wired to 30fps and the 4K canvas size.
-- **Other frame rates/resolutions** – Rendering 60fps, 1080p, or any non‑4K resolution is not yet supported.
 - **GoPro support** – A port for GoPro’s proprietary telemetry format is in progress and will be added in a future release thanks to exiftool.
 
 Feel free to open an issue or pull request if you need a different fps/resolution or GoPro support sooner. Happy hacking! 🎮
@@ -27,7 +25,17 @@ Feel free to open an issue or pull request if you need a different fps/resolutio
 ---
 ## Screenshots
 
-![HUD](screenshots/frame_0.png)
+| On footage | Synthetic preview (`cargo run --example preview`) |
+|---|---|
+| ![HUD](screenshots/frame_0.png) | ![HUD preview](screenshots/hud_preview.png) |
+
+## Resolution & frame rate
+
+The HUD is authored in "2160p design units" and scaled to whatever canvas you
+give it, so 1080p, 1440p and 4K all look identical. `compose` additionally
+probes the source footage with `ffprobe` and defaults the canvas to the
+clip's own resolution and frame rate — override with `--width`, `--height`
+and `--fps` if you want something else.
 
 ## Requirements
 
@@ -54,8 +62,8 @@ sudo apt install exiftool ffmpeg
 ## Installation
 
 ```bash
-git clone https://github.com/yourname/dashcam-hud
-cd dashcam-hud
+git clone https://github.com/albertjimenez/venture-hud-gps-overlay.git
+cd venture-hud-gps-overlay
 cargo build --release
 # Binary is at ./target/release/dashcam-hud
 ```
@@ -79,6 +87,14 @@ dashcam-hud inspect clip.MP4
 ```
 
 ---
+
+## Preview the HUD without footage
+
+```bash
+# Renders a synthetic telemetry HUD to a PNG — handy for tweaking the look
+cargo run --example preview -- hud.png 3840 2160
+cargo run --example preview -- hud_1080.png 1920 1080
+```
 
 ## Subcommands
 
@@ -277,19 +293,25 @@ dashcam-hud compose clip.MP4 out.mp4 --threads 4
 ```
 src/
 ├── main.rs                    CLI — render / compose / inspect subcommands
-├── pipeline.rs                Parallel render engine
+├── lib.rs                     Library root — modules below are public
+├── pipeline/engine.rs         Parallel render engine
 │                                • Rayon thread pool for frame rendering
 │                                • Producer/consumer channel → ffmpeg stdin
 │                                • MinimapCache pre-computed once, shared across threads
 │                                • G-history ring-buffer pre-computed per telemetry step
+│                                • ffprobe source probing for compose
 ├── hud/
 │   ├── elements.rs            HudElements struct — which widgets to draw
 │   ├── interpolation.rs       Smooth interpolation between telemetry frames
-│   └── renderer.rs            All five HUD widgets + compositor
+│   │                            (headings interpolate along the shortest arc)
+│   └── renderer.rs            All five HUD widgets + compositor, canvas-scaled
 └── telemetry/
     ├── extractor.rs           ExifTool wrapper — runs exiftool -ee -G3 -s -a -u
     ├── parser.rs              JSON → TelemetryFrame (DMS coords, accelerometer parsing)
     └── vantrue_frames.rs      Data models: TelemetryFrame, GpsFrame, AccelerometerFrame
+
+examples/
+└── preview.rs                 Render a synthetic HUD frame to PNG (no footage needed)
 ```
 
 ### Performance design

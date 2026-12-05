@@ -1,6 +1,6 @@
+use anyhow::{Context, Result};
 use exiftool::ExifTool;
 use serde_json::Value;
-use std::error::Error;
 use std::path::Path;
 
 /// Runs exiftool and returns raw JSON.
@@ -13,9 +13,11 @@ use std::path::Path;
 ///   -u include unknown/vendor tags — this is what surfaces GPSSpeedRef
 ///         on Vantrue files; without it the tag is silently omitted and the
 ///         parser falls back to knots, doubling the speed value.
-pub fn extract_metadata(file_path: &Path) -> Result<Value, Box<dyn Error>> {
-    let exiftool = ExifTool::new()?;
+pub fn extract_metadata(file_path: &Path) -> Result<Value> {
+    let exiftool = ExifTool::new().context("failed to start exiftool")?;
     let args = ["-ee", "-G3", "-s", "-a", "-u"];
-    let metadata_json: Value = exiftool.json(file_path, &args)?;
+    let metadata_json: Value = exiftool
+        .json(file_path, &args)
+        .context("exiftool json parse failed")?;
     Ok(metadata_json)
 }

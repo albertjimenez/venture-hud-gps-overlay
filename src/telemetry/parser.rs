@@ -54,8 +54,8 @@ pub fn parse_datetime_to_epoch(s: &str) -> Option<f64> {
     // Strip timezone: everything from '+' or trailing 'Z'
     let s = if let Some(idx) = s.find('+') {
         &s[..idx]
-    } else if s.ends_with('Z') {
-        &s[..s.len() - 1]
+    } else if let Some(stripped) = s.strip_suffix('Z') {
+        stripped
     } else {
         s
     };
@@ -82,7 +82,7 @@ pub fn parse_datetime_to_epoch(s: &str) -> Option<f64> {
 }
 
 fn days_since_epoch(year: u64, month: u64, day: u64) -> Option<i64> {
-    if year < 1970 || month < 1 || month > 12 || day < 1 {
+    if year < 1970 || day < 1 || !(1..=12).contains(&month) {
         return None;
     }
 

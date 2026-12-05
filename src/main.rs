@@ -1,17 +1,13 @@
-use quick_error::ResultExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
-mod hud;
-mod pipeline;
-mod telemetry;
-
-use hud::elements::HudElements;
-use pipeline::{OutputMode, RenderConfig};
-use telemetry::extractor::extract_metadata;
-use telemetry::parser::parse_telemetry;
+use dashcam_hud_rs::hud::elements::HudElements;
+use dashcam_hud_rs::pipeline::{self, OutputMode, RenderConfig};
+use dashcam_hud_rs::telemetry::extractor::extract_metadata;
+use dashcam_hud_rs::telemetry::parser::parse_telemetry;
+use dashcam_hud_rs::telemetry::vantrue_frames;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // CLI
@@ -55,6 +51,11 @@ dashcam-hud — render a transparent telemetry HUD and composite it over footage
 
   Example — compass + GPS only:
     dashcam-hud compose clip.MP4 out.mp4 --preset none --compass --gps-tag
+
+── RESOLUTION / FPS ───────────────────────────────────────────────────────────
+  `compose` auto-detects the source footage resolution and frame rate with
+  ffprobe, so the HUD always matches your clip. `render` defaults to 4K/30.
+  Override with --width / --height / --fps.
 "#
 )]
 struct Cli {
@@ -193,17 +194,20 @@ impl HudFlags {
 
 #[derive(Parser, Debug, Clone)]
 struct RenderTuning {
-    /// Canvas width in pixels
-    #[arg(long, default_value_t = 3840)]
-    width: u32,
+    /// Canvas width in pixels (default: source footage size for `compose`,
+    /// 3840 for `render`)
+    #[arg(long)]
+    width: Option<u32>,
 
-    /// Canvas height in pixels
-    #[arg(long, default_value_t = 2160)]
-    height: u32,
+    /// Canvas height in pixels (default: source footage size for `compose`,
+    /// 2160 for `render`)
+    #[arg(long)]
+    height: Option<u32>,
 
-    /// Output frame rate (must match your dashcam footage)
-    #[arg(long, default_value_t = 30)]
-    fps: u32,
+    /// Output frame rate (default: source footage fps for `compose`, 30 for
+    /// `render`)
+    #[arg(long)]
+    fps: Option<u32>,
 
     /// Maximum speed shown on speedometer (km/h)
     #[arg(long, default_value_t = 120.0)]
@@ -281,11 +285,9 @@ fn main() -> Result<()> {
 
 // ─── inspect ─────────────────────────────────────────────────────────────────
 
-fn cmd_inspect(input: &PathBuf, count: usize) -> Result<()> {
+fn cmd_inspect(input: &Path, count: usize) -> Result<()> {
     println!("Extracting telemetry from {}…", input.display());
-    let json = extract_metadata(input)
-        .context("exiftool extraction failed")
-        .expect("exiftool extraction failed");
+    let json = extract_metadata(input).context("exiftool extraction failed")?;
     let frames = parse_telemetry(&json);
     println!("Total telemetry frames: {}\n", frames.len());
 
@@ -344,7 +346,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         }
     };
 
-    let cfg = build_config(&args.tuning, elements, output_mode);
+    // `render` has no source to probe — fall back to the 4K/30 design canvas.
+    let cfg = build_config(&args.tuning, elements, output_mode, (3840, 2160, 30));
     print_render_summary(&frames, &cfg);
     pipeline::render(&frames, &cfg)?;
     println!("\n✓ Output: {}", args.output.display());
@@ -362,6 +365,20 @@ fn cmd_compose(args: ComposeArgs) -> Result<()> {
 
     let frames = load_telemetry(&args.input)?;
 
+    // Default the HUD canvas to the source footage resolution/fps so the
+    // overlay always matches the clip. Explicit --width/--height/--fps win.
+    let probed = pipeline::probe_video(&args.input);
+    let fallback = match &probed {
+        Some((w, h, fps)) => {
+            println!("  Source: {}x{} @ {}fps (auto-detected)", w, h, fps);
+            (*w, *h, *fps)
+        }
+        None => {
+            println!("  Source: could not probe with ffprobe — falling back to 3840x2160 @ 30fps");
+            (3840, 2160, 30)
+        }
+    };
+
     let cfg = build_config(
         &args.tuning,
         elements,
@@ -369,6 +386,7 @@ fn cmd_compose(args: ComposeArgs) -> Result<()> {
             source: args.input.clone(),
             output: args.output.clone(),
         },
+        fallback,
     );
     print_render_summary(&frames, &cfg);
     pipeline::render(&frames, &cfg)?;
@@ -393,11 +411,9 @@ fn configure_threads(threads: usize) {
     println!("dashcam-hud  ·  {} render threads", n);
 }
 
-fn load_telemetry(input: &PathBuf) -> Result<Vec<telemetry::vantrue_frames::TelemetryFrame>> {
+fn load_telemetry(input: &Path) -> Result<Vec<vantrue_frames::TelemetryFrame>> {
     println!("Extracting telemetry from {}…", input.display());
-    let json = extract_metadata(input)
-        .context("exiftool extraction failed")
-        .expect("exiftool extraction failed");
+    let json = extract_metadata(input).context("exiftool extraction failed")?;
     let frames = parse_telemetry(&json);
     println!(
         "Found {} telemetry frames  (1 frame = 1 second of video)",
@@ -412,11 +428,16 @@ fn load_telemetry(input: &PathBuf) -> Result<Vec<telemetry::vantrue_frames::Tele
     Ok(frames)
 }
 
-fn build_config(tuning: &RenderTuning, elements: HudElements, output: OutputMode) -> RenderConfig {
+fn build_config(
+    tuning: &RenderTuning,
+    elements: HudElements,
+    output: OutputMode,
+    fallback: (u32, u32, u32),
+) -> RenderConfig {
     RenderConfig {
-        width: tuning.width,
-        height: tuning.height,
-        fps: tuning.fps,
+        width: tuning.width.unwrap_or(fallback.0),
+        height: tuning.height.unwrap_or(fallback.1),
+        fps: tuning.fps.unwrap_or(fallback.2),
         max_speed: tuning.max_speed,
         elements,
         output,
@@ -424,7 +445,7 @@ fn build_config(tuning: &RenderTuning, elements: HudElements, output: OutputMode
     }
 }
 
-fn print_header(input: &PathBuf, output: &PathBuf, e: HudElements) {
+fn print_header(input: &Path, output: &Path, e: HudElements) {
     println!();
     println!("  Input : {}", input.display());
     println!("  Output: {}", output.display());
@@ -438,12 +459,12 @@ fn print_header(input: &PathBuf, output: &PathBuf, e: HudElements) {
     );
 }
 
-fn print_render_summary(frames: &[telemetry::vantrue_frames::TelemetryFrame], cfg: &RenderConfig) {
+fn print_render_summary(frames: &[vantrue_frames::TelemetryFrame], cfg: &RenderConfig) {
     // 1 TelemetryFrame = 1 second of video → total output frames = (n-1) * fps
     let total = (frames.len() - 1) * cfg.fps as usize;
     let dur = (frames.len() - 1) as f64;
     println!(
-        "\nRendering {} frames  ({:.0}s of telemetry @ {}fps)…\n",
-        total, dur, cfg.fps
+        "\nRendering {} frames  ({:.0}s of telemetry @ {}fps, {}x{})…\n",
+        total, dur, cfg.fps, cfg.width, cfg.height
     );
 }

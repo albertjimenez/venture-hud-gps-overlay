@@ -29,7 +29,7 @@
 ///////////////////////////////////////////////////////////////////////////////
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -38,10 +38,11 @@ use anyhow::{Context, Result};
 use image::RgbaImage;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
+use serde_json::Value;
 
 use crate::hud::elements::HudElements;
 use crate::hud::interpolation::interpolate;
-use crate::hud::renderer::{MinimapCache, draw_hud};
+use crate::hud::renderer::{MinimapCache, draw_hud, ui_scale};
 use crate::telemetry::vantrue_frames::TelemetryFrame;
 
 // ─── Public config ────────────────────────────────────────────────────────────
@@ -51,7 +52,7 @@ pub struct RenderConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Unused when GPS is available; kept for API compat and fallback.
+    /// Maximum speed shown on the speedometer dial (km/h).
     pub max_speed: f64,
     pub output: OutputMode,
     pub elements: HudElements,
@@ -73,18 +74,14 @@ pub enum OutputMode {
     ComposeWithSource { source: PathBuf, output: PathBuf },
 }
 
-impl Default for RenderConfig {
-    fn default() -> Self {
-        Self {
-            width: 3840,
-            height: 2160,
-            fps: 30,
-            max_speed: 120.0,
-            output: OutputMode::Frames(PathBuf::from("frames")),
-            elements: HudElements::default(),
-            sync_offset_s: 0.0,
-        }
-    }
+// ─── Shared render state ──────────────────────────────────────────────────────
+
+/// Read-only caches + progress bar shared across all render threads.
+/// Grouping them keeps the render function signatures short.
+struct RenderShared {
+    minimap_cache: Arc<MinimapCache>,
+    g_histories: Arc<Vec<Vec<(f32, f32)>>>,
+    pb: ProgressBar,
 }
 
 // ─── Job descriptor ───────────────────────────────────────────────────────────
@@ -100,8 +97,6 @@ pub struct Job {
     pub tele_b: usize,
     /// Lerp factor in [0, 1] between tele_a and tele_b.
     pub t: f64,
-    /// Which g_history entry to use (always == tele_a).
-    pub g_hist_idx: usize,
 }
 
 // ─── Job builder — the core sync logic ───────────────────────────────────────
@@ -144,10 +139,55 @@ pub fn build_jobs(n_tele: usize, fps: u32, sync_offset_s: f64) -> Vec<Job> {
                 tele_a: a,
                 tele_b: b,
                 t,
-                g_hist_idx: a,
             }
         })
         .collect()
+}
+
+// ─── Source probing ───────────────────────────────────────────────────────────
+
+/// Probe a video file with ffprobe and return (width, height, fps).
+///
+/// Used by `compose` to default the HUD canvas to the source footage
+/// resolution/frame rate instead of a hard-coded 4K/30.
+pub fn probe_video(path: &Path) -> Option<(u32, u32, u32)> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,r_frame_rate",
+            "-of",
+            "json",
+            path.to_str()?,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let stream = v.get("streams")?.get(0)?;
+    let width = stream.get("width")?.as_u64()? as u32;
+    let height = stream.get("height")?.as_u64()? as u32;
+    // r_frame_rate is a rational like "30000/1001"
+    let fps = stream
+        .get("r_frame_rate")?
+        .as_str()?
+        .split_once('/')
+        .map(|(num, den)| {
+            let n: f64 = num.parse().ok()?;
+            let d: f64 = den.parse().ok()?;
+            if d > 0.0 {
+                Some((n / d).round() as u32)
+            } else {
+                None
+            }
+        })?
+        .filter(|f| *f > 0)?;
+    Some((width, height, fps))
 }
 
 // ─── Entry point ──────────────────────────────────────────────────────────────
@@ -158,7 +198,11 @@ pub fn render(frames: &[TelemetryFrame], cfg: &RenderConfig) -> Result<()> {
     }
 
     // ── Pre-compute caches (shared read-only across rayon threads) ────────────
-    let minimap_cache = Arc::new(MinimapCache::build(frames, 280, 30));
+    // The minimap panel scales with the canvas, so its size is derived from
+    // the same UI scale the renderer uses.
+    let s = ui_scale(cfg.height);
+    let mm_size = ((280.0 * s).round() as u32).max(40);
+    let mm_margin = ((30.0 * s).round() as u32).max(8);
 
     let g_histories: Vec<Vec<(f32, f32)>> = (0..frames.len())
         .map(|i| {
@@ -173,7 +217,13 @@ pub fn render(frames: &[TelemetryFrame], cfg: &RenderConfig) -> Result<()> {
                 .collect()
         })
         .collect();
-    let g_histories = Arc::new(g_histories);
+
+    let pb = ProgressBar::new(0);
+    let mut shared = RenderShared {
+        minimap_cache: Arc::new(MinimapCache::build(frames, mm_size, mm_margin)),
+        g_histories: Arc::new(g_histories),
+        pb,
+    };
 
     // ── Build jobs ────────────────────────────────────────────────────────────
     let jobs = build_jobs(frames.len(), cfg.fps, cfg.sync_offset_s);
@@ -188,8 +238,8 @@ pub fn render(frames: &[TelemetryFrame], cfg: &RenderConfig) -> Result<()> {
     );
 
     // ── Progress bar ───────────────────────────────────────────────────────────
-    let pb = ProgressBar::new(total as u64);
-    pb.set_style(
+    shared.pb = ProgressBar::new(total as u64);
+    shared.pb.set_style(
         ProgressStyle::with_template(
             "[{elapsed_precise}] [{bar:50.cyan/blue}] {pos}/{len} frames  ({per_sec}, ETA {eta})",
         )
@@ -200,44 +250,19 @@ pub fn render(frames: &[TelemetryFrame], cfg: &RenderConfig) -> Result<()> {
     match &cfg.output {
         OutputMode::Frames(dir) => {
             std::fs::create_dir_all(dir)?;
-            render_frames(frames, &jobs, cfg, dir, &minimap_cache, &g_histories, &pb)
+            render_frames(frames, &jobs, cfg, dir, &shared)
         }
-        OutputMode::FfmpegPipe(video) => render_pipe(
-            frames,
-            &jobs,
-            cfg,
-            video,
-            None,
-            &minimap_cache,
-            &g_histories,
-            &pb,
-        ),
+        OutputMode::FfmpegPipe(video) => render_pipe(frames, &jobs, cfg, video, None, &shared),
         OutputMode::Both { frames_dir, video } => {
             std::fs::create_dir_all(frames_dir)?;
-            render_pipe(
-                frames,
-                &jobs,
-                cfg,
-                video,
-                Some(frames_dir.clone()),
-                &minimap_cache,
-                &g_histories,
-                &pb,
-            )
+            render_pipe(frames, &jobs, cfg, video, Some(frames_dir.clone()), &shared)
         }
-        OutputMode::ComposeWithSource { source, output } => render_compose(
-            frames,
-            &jobs,
-            cfg,
-            source,
-            output,
-            &minimap_cache,
-            &g_histories,
-            &pb,
-        ),
+        OutputMode::ComposeWithSource { source, output } => {
+            render_compose(frames, &jobs, cfg, source, output, &shared)
+        }
     }?;
 
-    pb.finish_with_message("Done!");
+    shared.pb.finish_with_message("Done!");
     Ok(())
 }
 
@@ -247,22 +272,19 @@ fn render_frames(
     telemetry: &[TelemetryFrame],
     jobs: &[Job],
     cfg: &RenderConfig,
-    dir: &PathBuf,
-    mm_cache: &Arc<MinimapCache>,
-    g_histories: &Arc<Vec<Vec<(f32, f32)>>>,
-    pb: &ProgressBar,
+    dir: &Path,
+    shared: &RenderShared,
 ) -> Result<()> {
     let tele = Arc::new(telemetry.to_vec());
     let cfg = Arc::new(cfg.clone());
-    let pb = Arc::new(pb.clone());
-    let dir = Arc::new(dir.clone());
+    let dir = Arc::new(dir.to_path_buf());
 
     jobs.par_iter().try_for_each(|job| -> Result<()> {
-        let img = render_one(&tele, job, &cfg, mm_cache, g_histories)?;
+        let img = render_one(&tele, job, &cfg, shared)?;
         let path = dir.join(format!("frame_{:05}.png", job.global));
         img.save(&path)
             .with_context(|| format!("Failed to save {}", path.display()))?;
-        pb.inc(1);
+        shared.pb.inc(1);
         Ok(())
     })
 }
@@ -273,51 +295,17 @@ fn render_pipe(
     telemetry: &[TelemetryFrame],
     jobs: &[Job],
     cfg: &RenderConfig,
-    video: &PathBuf,
+    video: &Path,
     frames_dir: Option<PathBuf>,
-    mm_cache: &Arc<MinimapCache>,
-    g_histories: &Arc<Vec<Vec<(f32, f32)>>>,
-    pb: &ProgressBar,
+    shared: &RenderShared,
 ) -> Result<()> {
-    let ncpus = num_cpus();
-    let (tx, rx) = mpsc::sync_channel::<(usize, RgbaImage)>(ncpus * 3);
-
-    let tele = Arc::new(telemetry.to_vec());
-    let cfg_arc = Arc::new(cfg.clone());
-    let pb_arc = Arc::new(pb.clone());
-    let jobs_arc = Arc::new(jobs.to_vec());
-
     let mut child = spawn_ffmpeg(cfg, video)?;
     let stdin_pipe = child.stdin.take().context("ffmpeg stdin unavailable")?;
-    let frames_dir_c = frames_dir.clone();
 
-    let writer = thread::spawn(move || -> Result<()> {
-        let mut stdin = stdin_pipe;
-        let mut pending = std::collections::BTreeMap::<usize, RgbaImage>::new();
-        let mut next = 0usize;
-        for (idx, img) in rx {
-            pending.insert(idx, img);
-            while let Some(img) = pending.remove(&next) {
-                stdin.write_all(img.as_raw())?;
-                if let Some(ref d) = frames_dir_c {
-                    img.save(d.join(format!("frame_{:05}.png", next)))?;
-                }
-                next += 1;
-            }
-        }
-        for (_, img) in pending {
-            stdin.write_all(img.as_raw())?;
-        }
-        Ok(())
-    });
+    let (tx, rx) = mpsc::sync_channel::<(usize, RgbaImage)>(num_cpus() * 3);
+    let writer = spawn_writer(stdin_pipe, rx, frames_dir);
+    render_jobs(&tx, jobs, telemetry, cfg, shared)?;
 
-    jobs_arc.par_iter().try_for_each(|job| -> Result<()> {
-        let img = render_one(&tele, job, &cfg_arc, mm_cache, g_histories)?;
-        tx.send((job.global, img)).context("Writer thread died")?;
-        pb_arc.inc(1);
-        Ok(())
-    })?;
-    drop(tx);
     writer
         .join()
         .map_err(|_| anyhow::anyhow!("Writer thread panicked"))??;
@@ -331,52 +319,45 @@ fn render_compose(
     telemetry: &[TelemetryFrame],
     jobs: &[Job],
     cfg: &RenderConfig,
-    source: &PathBuf,
-    output: &PathBuf,
-    mm_cache: &Arc<MinimapCache>,
-    g_histories: &Arc<Vec<Vec<(f32, f32)>>>,
-    pb: &ProgressBar,
+    source: &Path,
+    output: &Path,
+    shared: &RenderShared,
 ) -> Result<()> {
-    let ncpus = num_cpus();
-    let (tx, rx) = mpsc::sync_channel::<(usize, RgbaImage)>(ncpus * 3);
-
-    let tele = Arc::new(telemetry.to_vec());
-    let cfg_arc = Arc::new(cfg.clone());
-    let pb_arc = Arc::new(pb.clone());
-    let jobs_arc = Arc::new(jobs.to_vec());
-
     let mut child = spawn_ffmpeg_compose(cfg, source, output)?;
     let stdin_pipe = child.stdin.take().context("ffmpeg stdin unavailable")?;
 
-    let writer = thread::spawn(move || -> Result<()> {
-        let mut stdin = stdin_pipe;
-        let mut pending = std::collections::BTreeMap::<usize, RgbaImage>::new();
-        let mut next = 0usize;
-        for (idx, img) in rx {
-            pending.insert(idx, img);
-            while let Some(img) = pending.remove(&next) {
-                stdin.write_all(img.as_raw())?;
-                next += 1;
-            }
-        }
-        for (_, img) in pending {
-            stdin.write_all(img.as_raw())?;
-        }
-        Ok(())
-    });
+    let (tx, rx) = mpsc::sync_channel::<(usize, RgbaImage)>(num_cpus() * 3);
+    let writer = spawn_writer(stdin_pipe, rx, None);
+    render_jobs(&tx, jobs, telemetry, cfg, shared)?;
 
-    jobs_arc.par_iter().try_for_each(|job| -> Result<()> {
-        let img = render_one(&tele, job, &cfg_arc, mm_cache, g_histories)?;
-        tx.send((job.global, img)).context("Writer thread died")?;
-        pb_arc.inc(1);
-        Ok(())
-    })?;
-    drop(tx);
     writer
         .join()
         .map_err(|_| anyhow::anyhow!("Writer thread panicked"))??;
     child.wait().context("ffmpeg compose process failed")?;
     Ok(())
+}
+
+// ─── Shared render loop ──────────────────────────────────────────────────────
+
+/// Render every job in parallel and push the frames into the bounded channel
+/// consumed by the writer thread.
+fn render_jobs(
+    tx: &mpsc::SyncSender<(usize, RgbaImage)>,
+    jobs: &[Job],
+    telemetry: &[TelemetryFrame],
+    cfg: &RenderConfig,
+    shared: &RenderShared,
+) -> Result<()> {
+    let tele = Arc::new(telemetry.to_vec());
+    let cfg_arc = Arc::new(cfg.clone());
+    let jobs_arc = Arc::new(jobs.to_vec());
+
+    jobs_arc.par_iter().try_for_each(|job| -> Result<()> {
+        let img = render_one(&tele, job, &cfg_arc, shared)?;
+        tx.send((job.global, img)).context("Writer thread died")?;
+        shared.pb.inc(1);
+        Ok(())
+    })
 }
 
 // ─── Core per-frame render ────────────────────────────────────────────────────
@@ -385,12 +366,11 @@ fn render_one(
     frames: &[TelemetryFrame],
     job: &Job,
     cfg: &RenderConfig,
-    mm_cache: &MinimapCache,
-    g_histories: &[Vec<(f32, f32)>],
+    shared: &RenderShared,
 ) -> Result<RgbaImage> {
     let interp = interpolate(&frames[job.tele_a], &frames[job.tele_b], job.t);
     let all_frames = &frames[..=(job.tele_a + 1).min(frames.len() - 1)];
-    let g_history = &g_histories[job.g_hist_idx];
+    let g_history = &shared.g_histories[job.tele_a];
 
     let mut img = RgbaImage::new(cfg.width, cfg.height);
     draw_hud(
@@ -399,15 +379,44 @@ fn render_one(
         all_frames,
         cfg.max_speed,
         g_history,
-        mm_cache,
+        &shared.minimap_cache,
         cfg.elements,
     );
     Ok(img)
 }
 
+// ─── Writer thread ────────────────────────────────────────────────────────────
+
+/// Consume rendered frames from the channel and write them to `stdin`
+/// (ffmpeg) in order, optionally also saving PNG frames to `frames_dir`.
+fn spawn_writer<W: Write + Send + 'static>(
+    mut stdin: W,
+    rx: mpsc::Receiver<(usize, RgbaImage)>,
+    frames_dir: Option<PathBuf>,
+) -> thread::JoinHandle<Result<()>> {
+    thread::spawn(move || -> Result<()> {
+        let mut pending = std::collections::BTreeMap::<usize, RgbaImage>::new();
+        let mut next = 0usize;
+        for (idx, img) in rx {
+            pending.insert(idx, img);
+            while let Some(img) = pending.remove(&next) {
+                stdin.write_all(img.as_raw())?;
+                if let Some(ref d) = frames_dir {
+                    img.save(d.join(format!("frame_{:05}.png", next)))?;
+                }
+                next += 1;
+            }
+        }
+        for (_, img) in pending {
+            stdin.write_all(img.as_raw())?;
+        }
+        Ok(())
+    })
+}
+
 // ─── ffmpeg helpers ───────────────────────────────────────────────────────────
 
-fn spawn_ffmpeg(cfg: &RenderConfig, out_path: &PathBuf) -> Result<Child> {
+fn spawn_ffmpeg(cfg: &RenderConfig, out_path: &Path) -> Result<Child> {
     let ext = out_path
         .extension()
         .and_then(|e| e.to_str())
@@ -474,11 +483,7 @@ fn spawn_ffmpeg(cfg: &RenderConfig, out_path: &PathBuf) -> Result<Child> {
         .context("Failed to spawn ffmpeg — is it installed and on PATH?")
 }
 
-pub fn spawn_ffmpeg_compose(
-    cfg: &RenderConfig,
-    source: &PathBuf,
-    out_path: &PathBuf,
-) -> Result<Child> {
+pub fn spawn_ffmpeg_compose(cfg: &RenderConfig, source: &Path, out_path: &Path) -> Result<Child> {
     let size_str = format!("{}x{}", cfg.width, cfg.height);
     let fps_str = cfg.fps.to_string();
 
@@ -537,7 +542,7 @@ mod tests {
     #[test]
     fn frame_count_is_n_tele_minus_one_times_fps() {
         assert_eq!(build_jobs(5, 30, 0.0).len(), 4 * 30);
-        assert_eq!(build_jobs(2, 30, 0.0).len(), 1 * 30);
+        assert_eq!(build_jobs(2, 30, 0.0).len(), 30);
         assert_eq!(build_jobs(10, 60, 0.0).len(), 9 * 60);
     }
 
@@ -694,16 +699,6 @@ mod tests {
                 w[0].tele_a,
                 w[1].tele_a
             );
-        }
-    }
-
-    // ── g_hist_idx ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn g_hist_idx_always_equals_tele_a() {
-        let jobs = build_jobs(8, 30, 0.0);
-        for j in &jobs {
-            assert_eq!(j.g_hist_idx, j.tele_a);
         }
     }
 
