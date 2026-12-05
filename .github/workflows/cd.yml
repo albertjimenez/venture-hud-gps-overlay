@@ -107,7 +107,21 @@ jobs:
           fi
       - name: List Windows DLL imports (must be system DLLs only)
         if: matrix.target == 'x86_64-pc-windows-gnu'
-        run: x86_64-w64-mingw32-objdump -p "target/${{ matrix.target }}/release/dashcam-hud-rs{{ matrix.exe }}" | grep "DLL Name"
+        shell: bash
+        run: |
+          EXE="target/${{ matrix.target }}/release/dashcam-hud-rs${{ matrix.exe }}"
+          x86_64-w64-mingw32-objdump -p "$EXE" | grep "DLL Name"
+          # Enforce the promise in the step name: only Windows system DLLs
+          # may be imported (the build links the mingw runtime statically).
+          BAD=$(x86_64-w64-mingw32-objdump -p "$EXE" | grep "DLL Name" \
+            | awk '{print tolower($3)}' \
+            | grep -vE '^(kernel32|msvcrt|user32|gdi32|shell32|advapi32|ws2_32|winmm|ole32|setupapi|dbghelp|bcrypt|comdlg32|version|userenv|secur32|ntdll|api-ms-win-[a-z0-9-]+)\.dll$' \
+            || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Non-system DLL imports found:"
+            echo "$BAD"
+            exit 1
+          fi
       - name: Package
         shell: bash
         run: |
