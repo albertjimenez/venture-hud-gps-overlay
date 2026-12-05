@@ -65,7 +65,7 @@ jobs:
             rustflags: "-C link-arg=-static"
             archive: zip
             exe: .exe
-          - os: macos-14 # Apple Silicon runner
+          - os: macos-latest # Apple Silicon runner (macos-14 label retired)
             target: aarch64-apple-darwin
             builder: cargo
             apt_pkgs: ""
@@ -115,7 +115,7 @@ jobs:
           # may be imported (the build links the mingw runtime statically).
           BAD=$(x86_64-w64-mingw32-objdump -p "$EXE" | grep "DLL Name" \
             | awk '{print tolower($3)}' \
-            | grep -vE '^(kernel32|msvcrt|user32|gdi32|shell32|advapi32|ws2_32|winmm|ole32|setupapi|dbghelp|bcrypt|comdlg32|version|userenv|secur32|ntdll|api-ms-win-[a-z0-9-]+)\.dll$' \
+            | grep -vE '^(kernel32|msvcrt|user32|gdi32|shell32|advapi32|ws2_32|winmm|ole32|setupapi|dbghelp|bcrypt|bcryptprimitives|comdlg32|version|userenv|secur32|ntdll|api-ms-win-[a-z0-9-]+)\.dll$' \
             || true)
           if [ -n "$BAD" ]; then
             echo "::error::Non-system DLL imports found:"
